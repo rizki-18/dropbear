@@ -1,6 +1,6 @@
 --- a/svr-auth.c
 +++ b/svr-auth.c
-@@ -69,6 +69,505 @@
+@@ -69,6 +69,525 @@
  	TRACE(("leave send_msg_userauth_banner"))
  }
  
@@ -56,10 +56,10 @@
 +/* Banner final: Premium Servers, Notes, dan Thanks For Time diambil
 + * dari /etc/issue.net (bisa diedit menu); garis titik-titik, pemisah,
 + * dan INFO AKUN dari patch ini. Info disisipkan di antara Notes dan
-+ * Thanks. Semua baris dirata-tengahkan server selebar 42 kolom dan
++ * Thanks. Semua baris dirata-tengahkan server selebar 44 kolom dan
 + * diwarnai HTML font seperti yang dirender aplikasi, warna mengikuti
 + * menu utama script (pink-ungu-biru, cyan, lavender, emas). */
-+#define BANNER_LEBAR 42
++#define BANNER_LEBAR 44
 +static char banner_out[24576];
 +static size_t banner_pos;
 +
@@ -293,17 +293,28 @@
 +}
 +
 +/* Susun dan kirim banner final. user NULL = tanpa info akun
-+ * (akun tanpa entri db): banner bawaan saja, tetap satu kesatuan. */
++ * (akun tanpa entri db): banner bawaan saja, tetap satu kesatuan.
++ *
++ * Isi /etc/issue.net dihitung per baris, bukan per teks, supaya
++ * kalimatnya boleh diganti siapa pun:
++ *   baris pertama  = judul di atas
++ *   baris tengah   = Notes (boleh banyak baris)
++ *   baris terakhir = penutup di bawah
++ * Banner lama bergaya HTML tetap dibersihkan: tag dibuang, baris
++ * progres/SUKSES TERHUBUNG dilewati, dan kalau judul/penutup lama
++ * (Premium/Thanks) masih ada, baris itu yang dipakai di tempatnya. */
 +static void kirim_banner_final(const char *user, const char *masa,
 +		const char *sisa, const char *limit) {
 +	static char mentah[8192];
-+	static char premium[160], thanks[160], notes[2048];
++	static char premium[160], thanks[160];
++	static char daftar[48][512];
 +	buffer *msg;
-+	int ada_premium = 0, ada_thanks = 0, di_notes = 0;
++	int jumlah = 0, awal = 0, akhir, i;
++	int ada_html = 0, ada_premium = 0, ada_thanks = 0;
 +
 +	banner_pos = 0;
 +	banner_out[0] = '\0';
-+	premium[0] = thanks[0] = notes[0] = '\0';
++	premium[0] = thanks[0] = '\0';
 +	mentah[0] = '\0';
 +	if (svr_opts.banner && svr_opts.banner->len > 0) {
 +		unsigned int n = svr_opts.banner->len;
@@ -311,11 +322,12 @@
 +		memcpy(mentah, svr_opts.banner->data, n);
 +		mentah[n] = '\0';
 +	}
++	if (strchr(mentah, '<')) ada_html = 1;
 +
-+	/* Ambil Premium, Notes, Thanks dari issue.net baris per baris. */
++	/* Kumpulkan baris bersih issue.net. */
 +	{
 +		char *p = mentah;
-+		while (*p) {
++		while (*p && jumlah < 48) {
 +			char baris[1024], bersih[1024];
 +			size_t n = strcspn(p, "\n");
 +			if (n >= sizeof(baris)) n = sizeof(baris) - 1;
@@ -324,71 +336,80 @@
 +			p += strcspn(p, "\n");
 +			if (*p == '\n') p++;
 +			banner_bersih(baris, bersih, sizeof(bersih));
-+			if (banner_lewati(bersih)) continue;
-+			if (!ada_premium
-+					&& banner_berisi(bersih, "Premium")) {
-+				snprintf(premium, sizeof(premium), "%.159s", bersih);
-+				ada_premium = 1;
-+				di_notes = 1;
-+				continue;
-+			}
-+			if (banner_berisi(bersih, "Thanks")) {
-+				snprintf(thanks, sizeof(thanks), "%.159s", bersih);
-+				ada_thanks = 1;
-+				di_notes = 0;
-+				continue;
-+			}
-+			if (di_notes) {
-+				if (notes[0]) strncat(notes, " ",
-+						sizeof(notes) - strlen(notes) - 1);
-+				strncat(notes, bersih,
-+						sizeof(notes) - strlen(notes) - 1);
-+			}
++			/* Isi polos: baris kosong dipertahankan sebagai
++			 * jarak. Banner lama HTML: baris kosong dan
++			 * progres dilewati seperti sebelumnya. */
++			if (bersih[0] == '\0') {
++				if (ada_html) continue;
++			} else if (banner_lewati(bersih)) continue;
++			snprintf(daftar[jumlah], sizeof(daftar[0]),
++					"%.511s", bersih);
++			jumlah++;
 +		}
 +	}
++	akhir = jumlah;
++	while (awal < akhir && daftar[awal][0] == '\0') awal++;
++	while (akhir > awal && daftar[akhir - 1][0] == '\0') akhir--;
++	jumlah = akhir;
 +
-+	if (!ada_premium && !ada_thanks && notes[0] == '\0') {
-+		/* issue.net kosong / tidak dikenal: kirim apa adanya
-+		 * plus info akun, jangan menghilangkan banner custom. */
-+		if (mentah[0]) banner_tambah(mentah);
-+		if (user) {
-+			banner_kosong();
-+			banner_pemisah();
-+			banner_judul("INFO AKUN", "#c4b5fd", 0);
-+			banner_kosong();
-+			banner_info_baris("Layanan", "SSH", 0);
-+			banner_info_baris("Username", user, 0);
-+			banner_info_baris("Masa aktif", masa, 0);
-+			banner_info_baris("Sisa waktu", sisa, 1);
-+			banner_info_baris("Batas login", limit, 0);
-+			banner_kosong();
-+		}
-+	} else {
-+		if (!ada_premium)
-+			snprintf(premium, sizeof(premium), "Premium Servers");
-+		if (!ada_thanks)
-+			snprintf(thanks, sizeof(thanks), "Thanks For Time");
-+		banner_titik();
-+		banner_judul(premium, "#22d3ee", 1);
-+		banner_kosong();
-+		if (notes[0]) banner_notes(notes);
-+		banner_kosong();
-+		if (user) {
-+			char batas[64];
-+			snprintf(batas, sizeof(batas), "%s IP", limit);
-+			banner_pemisah();
-+			banner_judul("INFO AKUN", "#c4b5fd", 0);
-+			banner_kosong();
-+			banner_info_baris("Layanan", "SSH", 0);
-+			banner_info_baris("Username", user, 0);
-+			banner_info_baris("Masa aktif", masa, 0);
-+			banner_info_baris("Sisa waktu", sisa, 1);
-+			banner_info_baris("Batas login", batas, 0);
-+			banner_kosong();
-+		}
-+		banner_judul(thanks, "#ff5fa2", 0);
-+		banner_titik();
++	/* Judul: baris pertama. Banner lama judulnya baris Premium,
++	 * yang memang baris bersih pertama sesudah hiasan dibuang. */
++	if (jumlah > awal) {
++		snprintf(premium, sizeof(premium), "%.159s", daftar[awal]);
++		ada_premium = 1;
++		awal++;
 +	}
++	/* Penutup: baris terakhir, kecuali banner lama HTML yang
++	 * tidak punya baris penutup (baris terakhirnya Notes) dan
++	 * penutupnya memang belum ada. Isi polos hasil editan selalu
++	 * dihitung baris terakhir = penutup. */
++	if (jumlah - awal >= 1) {
++		const char *terakhir = daftar[jumlah - 1];
++		if (banner_berisi(terakhir, "Thanks")
++				|| (!ada_html && jumlah >= 2)) {
++			snprintf(thanks, sizeof(thanks),
++					"%.159s", terakhir);
++			ada_thanks = 1;
++			akhir = jumlah - 1;
++		}
++	}
++	/* Sisanya di tengah adalah Notes, tiap baris sendiri:
++	 * enter berarti baris baru, baris kosong berarti jarak.
++	 * Baris kosong di ujung tengah dibuang supaya tidak
++	 * dobel dengan jarak antar bagian dari patch. */
++	while (awal < akhir && daftar[awal][0] == '\0') awal++;
++	while (akhir > awal && daftar[akhir - 1][0] == '\0') akhir--;
++
++	if (!ada_premium)
++		snprintf(premium, sizeof(premium), "Premium Servers");
++	if (!ada_thanks)
++		snprintf(thanks, sizeof(thanks), "Thanks For Time");
++
++	banner_titik();
++	banner_judul(premium, "#22d3ee", 1);
++	banner_kosong();
++	if (awal < akhir) {
++		for (i = awal; i < akhir; i++) {
++			if (daftar[i][0] == '\0') banner_kosong();
++			else banner_notes(daftar[i]);
++		}
++		banner_kosong();
++	}
++	if (user) {
++		char batas[64];
++		snprintf(batas, sizeof(batas), "%s IP", limit);
++		banner_pemisah();
++		banner_judul("INFO AKUN", "#c4b5fd", 0);
++		banner_kosong();
++		banner_info_baris("Layanan", "SSH", 0);
++		banner_info_baris("Username", user, 0);
++		banner_info_baris("Masa aktif", masa, 0);
++		banner_info_baris("Sisa waktu", sisa, 1);
++		banner_info_baris("Batas login", batas, 0);
++		banner_kosong();
++	}
++	banner_judul(thanks, "#ff5fa2", 0);
++	banner_titik();
 +
 +	if (banner_pos == 0) return;
 +	msg = buf_new(banner_pos);
@@ -401,7 +422,6 @@
 +		svr_opts.banner = NULL;
 +	}
 +}
-+
 +
 +static void send_msg_info_akun() {
 +	static const char *bulan[] = { "Januari", "Februari", "Maret",
@@ -506,7 +526,7 @@
  /* handle a userauth request, check validity, pass to password or pubkey
   * checking, and handle success or failure */
  void recv_msg_userauth_request() {
-@@ -88,12 +587,10 @@
+@@ -88,12 +607,10 @@
  		return;
  	}
  
@@ -523,7 +543,7 @@
  
  	username = buf_getstring(ses.payload, &userlen);
  	servicename = buf_getstring(ses.payload, &servicelen);
-@@ -452,6 +949,10 @@
+@@ -452,6 +969,10 @@
  
  	TRACE(("enter send_msg_userauth_success"))
  
