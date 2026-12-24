@@ -1,14 +1,14 @@
 --- a/svr-auth.c
 +++ b/svr-auth.c
-@@ -69,6 +69,162 @@
+@@ -69,6 +69,195 @@
  	TRACE(("leave send_msg_userauth_banner"))
  }
  
 +/* Info akun (Rizki18): sesudah password terbukti benar, baca db akun
 + * script (/etc/ssh_expired.db, /etc/ssh_trial.db, /etc/ssh_max_login.db)
-+ * dan kirim info akun sebagai banner kedua. Gagal-aman: db tidak ada,
-+ * tidak terbaca, atau user tidak ditemukan = tidak kirim apa-apa,
-+ * banner bawaan /etc/issue.net tetap yang tampil dan login jalan
++ * dan kirim satu banner gabungan: banner bawaan /etc/issue.net
++ * plus info akun. Gagal-aman: db tidak ada, tidak terbaca, atau
++ * user tidak ditemukan = banner bawaan saja yang tampil dan login jalan
 + * seperti biasa. Tiap koneksi ditangani proses sendiri dan username
 + * diambil dari koneksi itu sendiri, jadi data tidak bisa tertukar. */
 +static int info_akun_cari(const char *path, const char *user,
@@ -51,6 +51,37 @@
 +	return era * 146097 + (long)doe - 719468;
 +}
 +
++
++/* Satu banner gabungan: sshj (aplikasi) hanya menyimpan banner
++ * terakhir, jadi banner bawaan dan info akun harus satu pesan.
++ * Banner bawaan tidak dikirim sebelum login lagi; dikirim di sini
++ * sesudah auth benar, digabung dengan info akun bila ada. */
++static void kirim_banner_gabungan(const char *info) {
++	buffer *msg;
++	unsigned int blen = 0;
++	size_t ilen = strlen(info);
++	if (svr_opts.banner) {
++		blen = svr_opts.banner->len;
++	}
++	if (blen == 0 && ilen == 0) {
++		return;
++	}
++	msg = buf_new(blen + ilen);
++	if (blen > 0) {
++		buf_putbytes(msg, svr_opts.banner->data, blen);
++	}
++	if (ilen > 0) {
++		buf_putbytes(msg, (const unsigned char*)info, ilen);
++	}
++	buf_setpos(msg, 0);
++	send_msg_userauth_banner(msg);
++	buf_free(msg);
++	if (svr_opts.banner) {
++		buf_free(svr_opts.banner);
++		svr_opts.banner = NULL;
++	}
++}
++
 +static void send_msg_info_akun() {
 +	static const char *bulan[] = { "Januari", "Februari", "Maret",
 +		"April", "Mei", "Juni", "Juli", "Agustus", "September",
@@ -60,18 +91,20 @@
 +	char masa[96], sisa[96], teks[1024];
 +	int ada_expired, ada_trial, ada_limit;
 +	size_t i, ulen;
-+	buffer *msg;
 +
 +	if (user == NULL || ses.authstate.pw_uid == 0) {
++		kirim_banner_gabungan("");
 +		return;
 +	}
 +	ulen = strlen(user);
 +	if (ulen == 0 || ulen > 64) {
++		kirim_banner_gabungan("");
 +		return;
 +	}
 +	for (i = 0; i < ulen; i++) {
 +		unsigned char c = (unsigned char)user[i];
 +		if (!isalnum(c) && c != '.' && c != '_' && c != '-') {
++			kirim_banner_gabungan("");
 +			return;
 +		}
 +	}
@@ -83,6 +116,7 @@
 +	ada_limit = info_akun_cari("/etc/ssh_max_login.db", user, ' ',
 +			limit, sizeof(limit));
 +	if (!ada_expired && !ada_trial) {
++		kirim_banner_gabungan("");
 +		return;
 +	}
 +	if (!ada_limit) {
@@ -96,10 +130,12 @@
 +		struct tm tmv;
 +		long detik;
 +		if (end == trial || *end != '\0' || epoch <= 0) {
++			kirim_banner_gabungan("");
 +			return;
 +		}
 +		t = (time_t)epoch;
 +		if (localtime_r(&t, &tmv) == NULL) {
++			kirim_banner_gabungan("");
 +			return;
 +		}
 +		snprintf(masa, sizeof(masa), "%d %s %d %02d:%02d",
@@ -125,6 +161,7 @@
 +				|| y < 2020 || y > 2100 || m < 1 || m > 12
 +				|| d < 1 || d > 31
 +				|| localtime_r(&now, &tmv) == NULL) {
++			kirim_banner_gabungan("");
 +			return;
 +		}
 +		snprintf(masa, sizeof(masa), "%d %s %d", d, bulan[m - 1], y);
@@ -153,17 +190,30 @@
 +		"<font color=\"#38bdf8\"><b>\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x95\xaf</b></font><br>\n",
 +		user, masa, sisa, limit);
 +
-+	msg = buf_new(strlen(teks));
-+	buf_putbytes(msg, (const unsigned char*)teks, strlen(teks));
-+	buf_setpos(msg, 0);
-+	send_msg_userauth_banner(msg);
-+	buf_free(msg);
++	kirim_banner_gabungan(teks);
 +}
 +
  /* handle a userauth request, check validity, pass to password or pubkey
   * checking, and handle success or failure */
  void recv_msg_userauth_request() {
-@@ -452,6 +608,10 @@
+@@ -88,12 +277,10 @@
+ 		return;
+ 	}
+ 
+-	/* send the banner if it exists, it will only exist once */
+-	if (svr_opts.banner) {
+-		send_msg_userauth_banner(svr_opts.banner);
+-		buf_free(svr_opts.banner);
+-		svr_opts.banner = NULL;
+-	}
++	/* Banner bawaan TIDAK dikirim di sini: klien sshj hanya
++	 * menyimpan banner terakhir, jadi banner bawaan digabung
++	 * dengan info akun dalam satu pesan sesudah auth benar
++	 * (kirim_banner_gabungan). */
+ 
+ 	username = buf_getstring(ses.payload, &userlen);
+ 	servicename = buf_getstring(ses.payload, &servicelen);
+@@ -452,6 +639,10 @@
  
  	TRACE(("enter send_msg_userauth_success"))
  
