@@ -1,9 +1,10 @@
 --- a/svr-auth.c
 +++ b/svr-auth.c
-@@ -69,6 +69,195 @@
+@@ -69,6 +69,486 @@
  	TRACE(("leave send_msg_userauth_banner"))
  }
  
++
 +/* Info akun (Rizki18): sesudah password terbukti benar, baca db akun
 + * script (/etc/ssh_expired.db, /etc/ssh_trial.db, /etc/ssh_max_login.db)
 + * dan kirim satu banner gabungan: banner bawaan /etc/issue.net
@@ -52,27 +53,327 @@
 +}
 +
 +
-+/* Satu banner gabungan: sshj (aplikasi) hanya menyimpan banner
-+ * terakhir, jadi banner bawaan dan info akun harus satu pesan.
-+ * Banner bawaan tidak dikirim sebelum login lagi; dikirim di sini
-+ * sesudah auth benar, digabung dengan info akun bila ada. */
-+static void kirim_banner_gabungan(const char *info) {
++/* Banner final: Premium Servers, Notes, dan Thanks For Time diambil
++ * dari /etc/issue.net (bisa diedit menu); garis titik-titik, pemisah,
++ * dan INFO AKUN dari patch ini. Info disisipkan di antara Notes dan
++ * Thanks. Semua baris dirata-tengahkan server selebar 38 kolom dan
++ * diwarnai HTML font seperti yang dirender aplikasi, warna mengikuti
++ * menu utama script (pink-ungu-biru, cyan, lavender, emas). */
++#define BANNER_LEBAR 38
++static char banner_out[24576];
++static size_t banner_pos;
++
++static void banner_tambah(const char *s) {
++	size_t n = strlen(s);
++	if (banner_pos + n >= sizeof(banner_out)) {
++		n = sizeof(banner_out) - banner_pos - 1;
++	}
++	memcpy(banner_out + banner_pos, s, n);
++	banner_pos += n;
++	banner_out[banner_pos] = '\0';
++}
++
++static int banner_panjang(const char *s) {
++	int n = 0;
++	while (*s) {
++		if (((unsigned char)*s & 0xc0) != 0x80) n++;
++		s++;
++	}
++	return n;
++}
++
++static void banner_pad(int visible) {
++	int pad = (BANNER_LEBAR - visible) / 2;
++	while (pad-- > 0) banner_tambah(" ");
++}
++
++static void banner_escape(const char *s) {
++	for (; *s; s++) {
++		if (*s == '&') banner_tambah("&amp;");
++		else if (*s == '<') banner_tambah("&lt;");
++		else if (*s == '>') banner_tambah("&gt;");
++		else {
++			char c[2] = { *s, '\0' };
++			banner_tambah(c);
++		}
++	}
++}
++
++/* Satu baris rata tengah, satu warna. */
++static void banner_baris(const char *teks, const char *warna, int tebal) {
++	char buka[96];
++	banner_pad(banner_panjang(teks));
++	snprintf(buka, sizeof(buka), "<font color=\"%s\">%s", warna,
++			tebal ? "<b>" : "");
++	banner_tambah(buka);
++	banner_escape(teks);
++	banner_tambah(tebal ? "</b></font><br>\n" : "</font><br>\n");
++}
++
++/* Garis hias gradasi pink-ungu-biru, rata tengah. */
++static void banner_gradasi(const char * const *simbol, int jumlah,
++		int spasi) {
++	static const char *warna[] = { "#ff5fa2", "#f472b6", "#e879c6",
++		"#c084fc", "#a78bfa", "#8b5cf6", "#818cf8", "#60a5fa",
++		"#38bdf8", "#38bdf8", "#7dd3fc", "#7dd3fc", "#38bdf8",
++		"#60a5fa", "#818cf8" };
++	int i, visible = jumlah + (spasi ? jumlah - 1 : 0);
++	char buka[96];
++	banner_pad(visible);
++	for (i = 0; i < jumlah; i++) {
++		snprintf(buka, sizeof(buka), "<font color=\"%s\"><b>",
++				warna[i % 15]);
++		banner_tambah(buka);
++		banner_tambah(simbol[i]);
++		banner_tambah("</b></font>");
++		if (spasi && i + 1 < jumlah) banner_tambah(" ");
++	}
++	banner_tambah("<br>\n");
++}
++
++static void banner_titik() {
++	static const char *simbol[] = { "\xe2\x80\xa2", "\xe2\x80\xa2",
++		"\xe2\x80\xa2", "\xe2\x80\xa2", "\xe2\x80\xa2",
++		"\xe2\x9d\x96", "\xe2\x80\xa2", "\xe2\x80\xa2",
++		"\xe2\x80\xa2", "\xe2\x80\xa2", "\xe2\x80\xa2" };
++	banner_gradasi(simbol, 11, 1);
++}
++
++static void banner_pemisah() {
++	static const char *simbol[] = { "*", "_", "*", "_", "*", "_",
++		"*", "_", "*", "_", "*", "_", "*", "_", "*" };
++	banner_gradasi(simbol, 15, 0);
++}
++
++/* Bersihkan satu baris issue.net: buang tag HTML, kode ANSI, dan
++ * hiasan lama (>>> <<< │ ╭ ╰ ═) di ujung-ujungnya. */
++static void banner_bersih(const char *in, char *out, size_t outlen) {
++	size_t o = 0;
++	int tag = 0;
++	for (; *in && o + 1 < outlen; in++) {
++		if (*in == '<') { tag = 1; continue; }
++		if (*in == '>') { tag = 0; continue; }
++		if (tag) continue;
++		if ((unsigned char)*in == 0x1b) {
++			while (*in && *in != 'm') in++;
++			continue;
++		}
++		out[o++] = *in;
++	}
++	out[o] = '\0';
++	/* rapikan spasi ganda dan potong ujung */
++	{
++		char tmp[1024];
++		size_t t = 0, i;
++		int spasi = 1;
++		for (i = 0; out[i] && t + 1 < sizeof(tmp); i++) {
++			if (out[i] == ' ' || out[i] == '\t' || out[i] == '\r') {
++				if (!spasi) tmp[t++] = ' ';
++				spasi = 1;
++			} else {
++				tmp[t++] = out[i];
++				spasi = 0;
++			}
++		}
++		while (t > 0 && tmp[t - 1] == ' ') t--;
++		tmp[t] = '\0';
++		snprintf(out, outlen, "%.*s", (int)outlen - 1, tmp);
++	}
++	/* buang hiasan ujung: >>> <<< │ ╭ ╰ ═ [ ] dan spasi */
++	for (;;) {
++		size_t n = strlen(out);
++		char *p = out;
++		while (*p == ' ' || *p == '>' || *p == '<' || *p == '['
++				|| *p == ']') p++;
++		if (strncmp(p, "\xe2\x94\x82", 3) == 0) p += 3;
++		if (strncmp(p, "\xe2\x95\xad", 3) == 0) p += 3;
++		if (strncmp(p, "\xe2\x95\xb0", 3) == 0) p += 3;
++		while (strncmp(p, "\xe2\x95\x90", 3) == 0) p += 3;
++		if (p != out) { memmove(out, p, strlen(p) + 1); continue; }
++		n = strlen(out);
++		while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '>'
++				|| out[n - 1] == '<' || out[n - 1] == '['
++				|| out[n - 1] == ']')) out[--n] = '\0';
++		if (n >= 3 && (strncmp(out + n - 3, "\xe2\x94\x82", 3) == 0
++				|| strncmp(out + n - 3, "\xe2\x95\xae", 3) == 0
++				|| strncmp(out + n - 3, "\xe2\x95\xaf", 3) == 0
++				|| strncmp(out + n - 3, "\xe2\x95\x90", 3) == 0)) {
++			out[n - 3] = '\0';
++			continue;
++		}
++		break;
++	}
++}
++
++static int banner_berisi(const char *s, const char *cari) {
++	size_t i, n = strlen(cari);
++	for (i = 0; s[i]; i++) {
++		size_t j;
++		for (j = 0; j < n; j++) {
++			if (tolower((unsigned char)s[i + j])
++					!= tolower((unsigned char)cari[j]))
++				break;
++		}
++		if (j == n) return 1;
++	}
++	return 0;
++}
++
++/* Baris hiasan/progres lama yang tidak ikut tampil. */
++static int banner_lewati(const char *s) {
++	if (s[0] == '\0') return 1;
++	if (banner_berisi(s, "Mulai Menghubungkan")) return 1;
++	if (banner_berisi(s, "SUKSES TERHUBUNG")) return 1;
++	if (strchr(s, '%') && strstr(s, "\xe2\x96\x88")) return 1;
++	return 0;
++}
++
++/* Notes dibungkus selebar 36, tiap baris rata tengah sendiri. */
++static void banner_notes(const char *notes) {
++	char sisa[2048];
++	snprintf(sisa, sizeof(sisa), "%.2047s", notes);
++	while (sisa[0]) {
++		char baris[128];
++		size_t n = strlen(sisa), potong;
++		if ((int)n <= 36) {
++			banner_baris(sisa, "#93c5fd", 0);
++			break;
++		}
++		potong = 36;
++		while (potong > 0 && sisa[potong] != ' ') potong--;
++		if (potong == 0) potong = 36;
++		memcpy(baris, sisa, potong);
++		baris[potong] = '\0';
++		banner_baris(baris, "#93c5fd", 0);
++		memmove(sisa, sisa + potong + (sisa[potong] == ' ' ? 1 : 0),
++				strlen(sisa + potong) + 1);
++	}
++}
++
++/* Baris info: label putih, nilai cyan, rata tengah sendiri. */
++static void banner_info_baris(const char *label, const char *nilai,
++		int emas) {
++	char polos[256];
++	snprintf(polos, sizeof(polos), "%s : %s", label, nilai);
++	banner_pad(banner_panjang(polos));
++	if (emas) {
++		banner_tambah("<font color=\"#fbbf24\"><b>");
++		banner_escape(polos);
++		banner_tambah("</b></font><br>\n");
++	} else {
++		banner_tambah("<font color=\"#f8fafc\">");
++		banner_escape(label);
++		banner_tambah(" : </font><font color=\"#22d3ee\">");
++		banner_escape(nilai);
++		banner_tambah("</font><br>\n");
++	}
++}
++
++static void banner_judul(const char *teks, const char *warna, int kapital) {
++	char polos[160];
++	size_t i;
++	snprintf(polos, sizeof(polos), "[  %s  ]", teks);
++	if (kapital) {
++		for (i = 0; polos[i]; i++)
++			polos[i] = toupper((unsigned char)polos[i]);
++	}
++	banner_baris(polos, warna, 1);
++}
++
++/* Susun dan kirim banner final. user NULL = tanpa info akun
++ * (akun tanpa entri db): banner bawaan saja, tetap satu kesatuan. */
++static void kirim_banner_final(const char *user, const char *masa,
++		const char *sisa, const char *limit) {
++	static char mentah[8192];
++	static char premium[160], thanks[160], notes[2048];
 +	buffer *msg;
-+	unsigned int blen = 0;
-+	size_t ilen = strlen(info);
-+	if (svr_opts.banner) {
-+		blen = svr_opts.banner->len;
++	int ada_premium = 0, ada_thanks = 0, di_notes = 0;
++
++	banner_pos = 0;
++	banner_out[0] = '\0';
++	premium[0] = thanks[0] = notes[0] = '\0';
++	mentah[0] = '\0';
++	if (svr_opts.banner && svr_opts.banner->len > 0) {
++		unsigned int n = svr_opts.banner->len;
++		if (n >= sizeof(mentah)) n = sizeof(mentah) - 1;
++		memcpy(mentah, svr_opts.banner->data, n);
++		mentah[n] = '\0';
 +	}
-+	if (blen == 0 && ilen == 0) {
-+		return;
++
++	/* Ambil Premium, Notes, Thanks dari issue.net baris per baris. */
++	{
++		char *p = mentah;
++		while (*p) {
++			char baris[1024], bersih[1024];
++			size_t n = strcspn(p, "\n");
++			if (n >= sizeof(baris)) n = sizeof(baris) - 1;
++			memcpy(baris, p, n);
++			baris[n] = '\0';
++			p += strcspn(p, "\n");
++			if (*p == '\n') p++;
++			banner_bersih(baris, bersih, sizeof(bersih));
++			if (banner_lewati(bersih)) continue;
++			if (!ada_premium
++					&& banner_berisi(bersih, "Premium")) {
++				snprintf(premium, sizeof(premium), "%.159s", bersih);
++				ada_premium = 1;
++				di_notes = 1;
++				continue;
++			}
++			if (banner_berisi(bersih, "Thanks")) {
++				snprintf(thanks, sizeof(thanks), "%.159s", bersih);
++				ada_thanks = 1;
++				di_notes = 0;
++				continue;
++			}
++			if (di_notes) {
++				if (notes[0]) strncat(notes, " ",
++						sizeof(notes) - strlen(notes) - 1);
++				strncat(notes, bersih,
++						sizeof(notes) - strlen(notes) - 1);
++			}
++		}
 +	}
-+	msg = buf_new(blen + ilen);
-+	if (blen > 0) {
-+		buf_putbytes(msg, svr_opts.banner->data, blen);
++
++	if (!ada_premium && !ada_thanks && notes[0] == '\0') {
++		/* issue.net kosong / tidak dikenal: kirim apa adanya
++		 * plus info akun, jangan menghilangkan banner custom. */
++		if (mentah[0]) banner_tambah(mentah);
++		if (user) {
++			banner_pemisah();
++			banner_judul("INFO AKUN", "#c4b5fd", 0);
++			banner_info_baris("Layanan", "SSH", 0);
++			banner_info_baris("Username", user, 0);
++			banner_info_baris("Masa aktif", masa, 0);
++			banner_info_baris("Sisa waktu", sisa, 1);
++			banner_info_baris("Batas login", limit, 0);
++		}
++	} else {
++		if (!ada_premium)
++			snprintf(premium, sizeof(premium), "Premium Servers");
++		if (!ada_thanks)
++			snprintf(thanks, sizeof(thanks), "Thanks For Time");
++		banner_titik();
++		banner_judul(premium, "#22d3ee", 1);
++		if (notes[0]) banner_notes(notes);
++		if (user) {
++			char batas[64];
++			snprintf(batas, sizeof(batas), "%s IP", limit);
++			banner_pemisah();
++			banner_judul("INFO AKUN", "#c4b5fd", 0);
++			banner_info_baris("Layanan", "SSH", 0);
++			banner_info_baris("Username", user, 0);
++			banner_info_baris("Masa aktif", masa, 0);
++			banner_info_baris("Sisa waktu", sisa, 1);
++			banner_info_baris("Batas login", batas, 0);
++		}
++		banner_judul(thanks, "#ff5fa2", 0);
++		banner_titik();
 +	}
-+	if (ilen > 0) {
-+		buf_putbytes(msg, (const unsigned char*)info, ilen);
-+	}
++
++	if (banner_pos == 0) return;
++	msg = buf_new(banner_pos);
++	buf_putbytes(msg, (const unsigned char *)banner_out, banner_pos);
 +	buf_setpos(msg, 0);
 +	send_msg_userauth_banner(msg);
 +	buf_free(msg);
@@ -82,29 +383,30 @@
 +	}
 +}
 +
++
 +static void send_msg_info_akun() {
 +	static const char *bulan[] = { "Januari", "Februari", "Maret",
 +		"April", "Mei", "Juni", "Juli", "Agustus", "September",
 +		"Oktober", "November", "Desember" };
 +	const char *user = ses.authstate.pw_name;
 +	char expired[64], trial[64], limit[32];
-+	char masa[96], sisa[96], teks[1024];
++	char masa[96], sisa[96];
 +	int ada_expired, ada_trial, ada_limit;
 +	size_t i, ulen;
 +
 +	if (user == NULL || ses.authstate.pw_uid == 0) {
-+		kirim_banner_gabungan("");
++		kirim_banner_final(NULL, NULL, NULL, NULL);
 +		return;
 +	}
 +	ulen = strlen(user);
 +	if (ulen == 0 || ulen > 64) {
-+		kirim_banner_gabungan("");
++		kirim_banner_final(NULL, NULL, NULL, NULL);
 +		return;
 +	}
 +	for (i = 0; i < ulen; i++) {
 +		unsigned char c = (unsigned char)user[i];
 +		if (!isalnum(c) && c != '.' && c != '_' && c != '-') {
-+			kirim_banner_gabungan("");
++			kirim_banner_final(NULL, NULL, NULL, NULL);
 +			return;
 +		}
 +	}
@@ -116,7 +418,7 @@
 +	ada_limit = info_akun_cari("/etc/ssh_max_login.db", user, ' ',
 +			limit, sizeof(limit));
 +	if (!ada_expired && !ada_trial) {
-+		kirim_banner_gabungan("");
++		kirim_banner_final(NULL, NULL, NULL, NULL);
 +		return;
 +	}
 +	if (!ada_limit) {
@@ -130,12 +432,12 @@
 +		struct tm tmv;
 +		long detik;
 +		if (end == trial || *end != '\0' || epoch <= 0) {
-+			kirim_banner_gabungan("");
++			kirim_banner_final(NULL, NULL, NULL, NULL);
 +			return;
 +		}
 +		t = (time_t)epoch;
 +		if (localtime_r(&t, &tmv) == NULL) {
-+			kirim_banner_gabungan("");
++			kirim_banner_final(NULL, NULL, NULL, NULL);
 +			return;
 +		}
 +		snprintf(masa, sizeof(masa), "%d %s %d %02d:%02d",
@@ -161,7 +463,7 @@
 +				|| y < 2020 || y > 2100 || m < 1 || m > 12
 +				|| d < 1 || d > 31
 +				|| localtime_r(&now, &tmv) == NULL) {
-+			kirim_banner_gabungan("");
++			kirim_banner_final(NULL, NULL, NULL, NULL);
 +			return;
 +		}
 +		snprintf(masa, sizeof(masa), "%d %s %d", d, bulan[m - 1], y);
@@ -179,24 +481,13 @@
 +		}
 +	}
 +
-+	snprintf(teks, sizeof(teks),
-+		"<br>\n"
-+		"<font color=\"#38bdf8\"><b>\xe2\x95\xad\xe2\x94\x80 INFO AKUN \xe2\x94\x80\xe2\x95\xae</b></font><br>\n"
-+		"Layanan    : SSH<br>\n"
-+		"Username   : %s<br>\n"
-+		"Masa aktif : %s<br>\n"
-+		"<font color=\"#6ee7a0\"><b>Sisa waktu : %s</b></font><br>\n"
-+		"Batas login: %s IP<br>\n"
-+		"<font color=\"#38bdf8\"><b>\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x95\xaf</b></font><br>\n",
-+		user, masa, sisa, limit);
-+
-+	kirim_banner_gabungan(teks);
++	kirim_banner_final(user, masa, sisa, limit);
 +}
 +
  /* handle a userauth request, check validity, pass to password or pubkey
   * checking, and handle success or failure */
  void recv_msg_userauth_request() {
-@@ -88,12 +277,10 @@
+@@ -88,12 +568,10 @@
  		return;
  	}
  
@@ -207,13 +498,13 @@
 -		svr_opts.banner = NULL;
 -	}
 +	/* Banner bawaan TIDAK dikirim di sini: klien sshj hanya
-+	 * menyimpan banner terakhir, jadi banner bawaan digabung
-+	 * dengan info akun dalam satu pesan sesudah auth benar
-+	 * (kirim_banner_gabungan). */
++	 * menyimpan banner terakhir, jadi banner digabung dengan
++	 * info akun dalam satu pesan sesudah auth benar
++	 * (kirim_banner_final). */
  
  	username = buf_getstring(ses.payload, &userlen);
  	servicename = buf_getstring(ses.payload, &servicelen);
-@@ -452,6 +639,10 @@
+@@ -452,6 +930,10 @@
  
  	TRACE(("enter send_msg_userauth_success"))
  
