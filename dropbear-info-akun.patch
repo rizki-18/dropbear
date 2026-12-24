@@ -56,10 +56,10 @@
 +/* Banner final: Premium Servers, Notes, dan Thanks For Time diambil
 + * dari /etc/issue.net (bisa diedit menu); garis titik-titik, pemisah,
 + * dan INFO AKUN dari patch ini. Info disisipkan di antara Notes dan
-+ * Thanks. Semua baris dirata-tengahkan server selebar 38 kolom dan
++ * Thanks. Semua baris dirata-tengahkan server selebar 42 kolom dan
 + * diwarnai HTML font seperti yang dirender aplikasi, warna mengikuti
 + * menu utama script (pink-ungu-biru, cyan, lavender, emas). */
-+#define BANNER_LEBAR 38
++#define BANNER_LEBAR 42
 +static char banner_out[24576];
 +static size_t banner_pos;
 +
@@ -242,7 +242,7 @@
 + * menurut panjangnya. */
 +static void banner_notes(const char *notes) {
 +	char sisa[2048];
-+	int lebar = BANNER_LEBAR - 4;
++	int lebar = BANNER_LEBAR - 8;
 +	snprintf(sisa, sizeof(sisa), "%.2047s", notes);
 +	while (sisa[0]) {
 +		char baris[128];
