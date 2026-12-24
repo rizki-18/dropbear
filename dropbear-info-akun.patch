@@ -1,0 +1,176 @@
+--- a/svr-auth.c
++++ b/svr-auth.c
+@@ -69,6 +69,162 @@
+ 	TRACE(("leave send_msg_userauth_banner"))
+ }
+ 
++/* Info akun (Rizki18): sesudah password terbukti benar, baca db akun
++ * script (/etc/ssh_expired.db, /etc/ssh_trial.db, /etc/ssh_max_login.db)
++ * dan kirim info akun sebagai banner kedua. Gagal-aman: db tidak ada,
++ * tidak terbaca, atau user tidak ditemukan = tidak kirim apa-apa,
++ * banner bawaan /etc/issue.net tetap yang tampil dan login jalan
++ * seperti biasa. Tiap koneksi ditangani proses sendiri dan username
++ * diambil dari koneksi itu sendiri, jadi data tidak bisa tertukar. */
++static int info_akun_cari(const char *path, const char *user,
++		char sep, char *out, unsigned int outlen) {
++	FILE *f;
++	char line[512];
++	size_t ulen = strlen(user);
++
++	f = fopen(path, "r");
++	if (f == NULL) {
++		return 0;
++	}
++	while (fgets(line, sizeof(line), f) != NULL) {
++		if (strncmp(line, user, ulen) == 0 && line[ulen] == sep) {
++			char *val = line + ulen + 1;
++			size_t vlen = strcspn(val, " \t\r\n");
++			if (vlen == 0 || vlen >= outlen) {
++				fclose(f);
++				return 0;
++			}
++			memcpy(out, val, vlen);
++			out[vlen] = '\0';
++			fclose(f);
++			return 1;
++		}
++	}
++	fclose(f);
++	return 0;
++}
++
++static long info_akun_hari(int y, int m, int d) {
++	/* days_from_civil (Howard Hinnant), hari sejak 1970-01-01 */
++	long era;
++	unsigned int yoe, doy, doe;
++	y -= m <= 2;
++	era = (y >= 0 ? y : y - 399) / 400;
++	yoe = (unsigned int)(y - era * 400);
++	doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
++	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++	return era * 146097 + (long)doe - 719468;
++}
++
++static void send_msg_info_akun() {
++	static const char *bulan[] = { "Januari", "Februari", "Maret",
++		"April", "Mei", "Juni", "Juli", "Agustus", "September",
++		"Oktober", "November", "Desember" };
++	const char *user = ses.authstate.pw_name;
++	char expired[64], trial[64], limit[32];
++	char masa[96], sisa[96], teks[1024];
++	int ada_expired, ada_trial, ada_limit;
++	size_t i, ulen;
++	buffer *msg;
++
++	if (user == NULL || ses.authstate.pw_uid == 0) {
++		return;
++	}
++	ulen = strlen(user);
++	if (ulen == 0 || ulen > 64) {
++		return;
++	}
++	for (i = 0; i < ulen; i++) {
++		unsigned char c = (unsigned char)user[i];
++		if (!isalnum(c) && c != '.' && c != '_' && c != '-') {
++			return;
++		}
++	}
++
++	ada_expired = info_akun_cari("/etc/ssh_expired.db", user, ':',
++			expired, sizeof(expired));
++	ada_trial = info_akun_cari("/etc/ssh_trial.db", user, ':',
++			trial, sizeof(trial));
++	ada_limit = info_akun_cari("/etc/ssh_max_login.db", user, ' ',
++			limit, sizeof(limit));
++	if (!ada_expired && !ada_trial) {
++		return;
++	}
++	if (!ada_limit) {
++		snprintf(limit, sizeof(limit), "-");
++	}
++
++	if (ada_trial) {
++		char *end = NULL;
++		long epoch = strtol(trial, &end, 10);
++		time_t t;
++		struct tm tmv;
++		long detik;
++		if (end == trial || *end != '\0' || epoch <= 0) {
++			return;
++		}
++		t = (time_t)epoch;
++		if (localtime_r(&t, &tmv) == NULL) {
++			return;
++		}
++		snprintf(masa, sizeof(masa), "%d %s %d %02d:%02d",
++				tmv.tm_mday, bulan[tmv.tm_mon],
++				tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min);
++		detik = epoch - (long)time(NULL);
++		if (detik <= 0) {
++			snprintf(sisa, sizeof(sisa), "sudah berakhir");
++		} else if (detik >= 3600) {
++			snprintf(sisa, sizeof(sisa), "%ld jam %ld menit lagi",
++					detik / 3600, (detik % 3600) / 60);
++		} else {
++			snprintf(sisa, sizeof(sisa), "%ld menit lagi",
++					(detik + 59) / 60);
++		}
++	} else {
++		int y, m, d;
++		char extra;
++		time_t now = time(NULL);
++		struct tm tmv;
++		long selisih;
++		if (sscanf(expired, "%d-%d-%d%c", &y, &m, &d, &extra) != 3
++				|| y < 2020 || y > 2100 || m < 1 || m > 12
++				|| d < 1 || d > 31
++				|| localtime_r(&now, &tmv) == NULL) {
++			return;
++		}
++		snprintf(masa, sizeof(masa), "%d %s %d", d, bulan[m - 1], y);
++		selisih = info_akun_hari(y, m, d)
++			- info_akun_hari(tmv.tm_year + 1900,
++					tmv.tm_mon + 1, tmv.tm_mday);
++		if (selisih > 1) {
++			snprintf(sisa, sizeof(sisa), "%ld hari lagi", selisih);
++		} else if (selisih == 1) {
++			snprintf(sisa, sizeof(sisa), "1 hari lagi");
++		} else if (selisih == 0) {
++			snprintf(sisa, sizeof(sisa), "berakhir hari ini");
++		} else {
++			snprintf(sisa, sizeof(sisa), "sudah berakhir");
++		}
++	}
++
++	snprintf(teks, sizeof(teks),
++		"<br>\n"
++		"<font color=\"#38bdf8\"><b>\xe2\x95\xad\xe2\x94\x80 INFO AKUN \xe2\x94\x80\xe2\x95\xae</b></font><br>\n"
++		"Layanan    : SSH<br>\n"
++		"Username   : %s<br>\n"
++		"Masa aktif : %s<br>\n"
++		"<font color=\"#6ee7a0\"><b>Sisa waktu : %s</b></font><br>\n"
++		"Batas login: %s IP<br>\n"
++		"<font color=\"#38bdf8\"><b>\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x95\xaf</b></font><br>\n",
++		user, masa, sisa, limit);
++
++	msg = buf_new(strlen(teks));
++	buf_putbytes(msg, (const unsigned char*)teks, strlen(teks));
++	buf_setpos(msg, 0);
++	send_msg_userauth_banner(msg);
++	buf_free(msg);
++}
++
+ /* handle a userauth request, check validity, pass to password or pubkey
+  * checking, and handle success or failure */
+ void recv_msg_userauth_request() {
+@@ -452,6 +608,10 @@
+ 
+ 	TRACE(("enter send_msg_userauth_success"))
+ 
++	/* Info akun hanya sesudah auth terbukti benar, sebelum
++	 * balasan sukses. Gagal membaca db tidak menggagalkan login. */
++	send_msg_info_akun();
++
+ 	CHECKCLEARTOWRITE();
+ 
+ 	buf_putbyte(ses.writepayload, SSH_MSG_USERAUTH_SUCCESS);
