@@ -1,6 +1,6 @@
 --- a/svr-auth.c
 +++ b/svr-auth.c
-@@ -69,6 +69,486 @@
+@@ -69,6 +69,505 @@
  	TRACE(("leave send_msg_userauth_banner"))
  }
  
@@ -82,9 +82,18 @@
 +	return n;
 +}
 +
++/* Rata tengah otomatis: spasi kiri dihitung dari panjang
++ * terlihat baris ini sendiri, bukan spasi tetap. Baris yang
++ * lebih panjang dari lebar banner tidak diberi spasi. */
 +static void banner_pad(int visible) {
 +	int pad = (BANNER_LEBAR - visible) / 2;
++	if (pad < 0) pad = 0;
 +	while (pad-- > 0) banner_tambah(" ");
++}
++
++/* Satu baris kosong pemisah antar bagian. */
++static void banner_kosong() {
++	banner_tambah("<br>\n");
 +}
 +
 +static void banner_escape(const char *s) {
@@ -228,20 +237,23 @@
 +	return 0;
 +}
 +
-+/* Notes dibungkus selebar 36, tiap baris rata tengah sendiri. */
++/* Notes dibungkus sedikit lebih sempit dari lebar banner,
++ * tiap baris hasil bungkus dirata-tengahkan sendiri-sendiri
++ * menurut panjangnya. */
 +static void banner_notes(const char *notes) {
 +	char sisa[2048];
++	int lebar = BANNER_LEBAR - 4;
 +	snprintf(sisa, sizeof(sisa), "%.2047s", notes);
 +	while (sisa[0]) {
 +		char baris[128];
 +		size_t n = strlen(sisa), potong;
-+		if ((int)n <= 36) {
++		if ((int)n <= lebar) {
 +			banner_baris(sisa, "#93c5fd", 0);
 +			break;
 +		}
-+		potong = 36;
++		potong = lebar;
 +		while (potong > 0 && sisa[potong] != ' ') potong--;
-+		if (potong == 0) potong = 36;
++		if (potong == 0) potong = lebar;
 +		memcpy(baris, sisa, potong);
 +		baris[potong] = '\0';
 +		banner_baris(baris, "#93c5fd", 0);
@@ -340,13 +352,16 @@
 +		 * plus info akun, jangan menghilangkan banner custom. */
 +		if (mentah[0]) banner_tambah(mentah);
 +		if (user) {
++			banner_kosong();
 +			banner_pemisah();
 +			banner_judul("INFO AKUN", "#c4b5fd", 0);
++			banner_kosong();
 +			banner_info_baris("Layanan", "SSH", 0);
 +			banner_info_baris("Username", user, 0);
 +			banner_info_baris("Masa aktif", masa, 0);
 +			banner_info_baris("Sisa waktu", sisa, 1);
 +			banner_info_baris("Batas login", limit, 0);
++			banner_kosong();
 +		}
 +	} else {
 +		if (!ada_premium)
@@ -355,17 +370,21 @@
 +			snprintf(thanks, sizeof(thanks), "Thanks For Time");
 +		banner_titik();
 +		banner_judul(premium, "#22d3ee", 1);
++		banner_kosong();
 +		if (notes[0]) banner_notes(notes);
++		banner_kosong();
 +		if (user) {
 +			char batas[64];
 +			snprintf(batas, sizeof(batas), "%s IP", limit);
 +			banner_pemisah();
 +			banner_judul("INFO AKUN", "#c4b5fd", 0);
++			banner_kosong();
 +			banner_info_baris("Layanan", "SSH", 0);
 +			banner_info_baris("Username", user, 0);
 +			banner_info_baris("Masa aktif", masa, 0);
 +			banner_info_baris("Sisa waktu", sisa, 1);
 +			banner_info_baris("Batas login", batas, 0);
++			banner_kosong();
 +		}
 +		banner_judul(thanks, "#ff5fa2", 0);
 +		banner_titik();
@@ -487,7 +506,7 @@
  /* handle a userauth request, check validity, pass to password or pubkey
   * checking, and handle success or failure */
  void recv_msg_userauth_request() {
-@@ -88,12 +568,10 @@
+@@ -88,12 +587,10 @@
  		return;
  	}
  
@@ -504,7 +523,7 @@
  
  	username = buf_getstring(ses.payload, &userlen);
  	servicename = buf_getstring(ses.payload, &servicelen);
-@@ -452,6 +930,10 @@
+@@ -452,6 +949,10 @@
  
  	TRACE(("enter send_msg_userauth_success"))
  
